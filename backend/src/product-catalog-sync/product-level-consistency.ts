@@ -41,7 +41,7 @@ const PRODUCT_LEVEL_FIELDS = Object.keys(PRODUCT_LEVEL_FIELD_LABELS) as ProductL
 
 /** One field this specific row needs flagged in its Sync Status cell (spec §9). */
 export interface ProductLevelFieldDisagreement {
-  /** `variantOptions` when the row leaves blank an option its siblings fill (issue #28). */
+  /** `variantOptions` when the row leaves an option without a value (issue #29) or blank where its siblings fill it (issue #28). */
   field: ProductLevelField | "variantOptions"
   /** Exact Sync Status text per spec §9's table - ready to write back as-is. */
   message: string
@@ -104,6 +104,13 @@ export function checkProductLevelFieldConsistency(products: CanonicalProduct[]):
 
       for (const row of outcome.dissentingRows) {
         disagreementsByRow.get(row)!.push({ field, message: buildDissentingRowMessage(field, outcome.majorityCount) })
+      }
+    }
+
+    for (const row of siblings) {
+      for (const option of row.variantOptions.filter(({ optionValue }) => optionValue.trim() === "")) {
+        handlesWithAnyDisagreement.add(handle)
+        disagreementsByRow.get(row)!.push({ field: "variantOptions", message: buildOptionWithoutValueMessage(option.optionName) })
       }
     }
 
@@ -216,4 +223,9 @@ function buildTieMessage(field: ProductLevelField): string {
 /** Exact Sync Status text for a row that leaves blank an option its siblings fill (issue #28). */
 function buildMissingOptionMessage(optionName: string): string {
   return `⚠ Option "${optionName}" is blank – every variant of this product needs a value`
+}
+
+/** Exact Sync Status text for a row naming an option but giving it no value (issue #29). */
+function buildOptionWithoutValueMessage(optionName: string): string {
+  return `⚠ Option "${optionName}" has no value`
 }

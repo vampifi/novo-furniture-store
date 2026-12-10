@@ -70,7 +70,9 @@ Medusa  (products, variants, prices — MeiliSearch index updates automatically)
 
 One row per **variant** (not per product), mirroring Medusa's own CSV import convention (ADR 0003). Variants of the same product share a `Product Handle`.
 
-**Recurring pattern**: any supplier-sourced, customer-facing field is a *paired column* — `Supplier X` (Adapter-Owned, always refreshed) plus `X` (Business-Owned, seeded once from `Supplier X`, then frozen for the business owner to edit). This lets the business owner rename/rewrite anything customer-facing without it being silently overwritten on the next sync.
+**Recurring pattern**: any supplier-sourced, customer-facing field is a *paired column* — `Supplier X` (Adapter-Owned, always refreshed) plus `X` (Business-Owned, filled from `Supplier X` whenever it is blank (Seeding), otherwise never overwritten). This lets the business owner rename/rewrite anything customer-facing without it being silently overwritten on the next sync.
+
+**Reading a Supplier Tab** (ADR 0007): row 1 is the header, and every column is found by its header text, ignoring letter case and surrounding or repeated spaces. Columns can be in any order, and columns the sync doesn't know are ignored. Product Handle, SKU, Supplier SKU, Sync Status and Last Synced At are required. A missing required column, a duplicated header, or an `Option N Name` column without its `Option N Value` column (or the reverse) stops the cycle before anything is written. Repeated column groups (Option N, Image N URL, Attribute N) work for any N. A Business-Owned Field containing `-` is a **Deliberate Blank**: it is treated as empty and never seeded.
 
 ### Product grouping
 | Column | Ownership |
@@ -101,6 +103,8 @@ One row per **variant** (not per product), mirroring Medusa's own CSV import con
 |---|---|
 | Supplier Option N Name | Option N Name |
 | Supplier Option N Value | Option N Value |
+
+Option N exists only where the business `Option N Name/Value` columns exist: supplier option columns alone never create an option, since offering a variation is the business owner's choice. A row with an option name but no value (blank or `-`) blocks the product with `⚠ Option "<name>" has no value`.
 
 ### Images
 | Column | Ownership |
@@ -231,6 +235,7 @@ One unified `Sync Status` column per row:
 | `⚠ This product's variants disagree on <field> — check all rows, may not apply to every variant` | Product-level disagreement, no clear majority |
 | `⚠ <Category/Collection/Type/Shipping Profile/Sales Channel> "<value>" doesn't exist in Medusa` | A reference that can't be resolved; the product doesn't sync, others do (#25, #27) |
 | `⚠ Option "<name>" is blank – every variant of this product needs a value` | A row leaves blank an option its sibling rows fill; the product doesn't sync, others do (#28) |
+| `⚠ Option "<name>" has no value` | A row names an option but gives it no value; the product doesn't sync, others do (#29) |
 
 Plus a **`Last Synced At`** timestamp, updated whenever a row successfully syncs.
 
@@ -256,5 +261,4 @@ Plus a **`Last Synced At`** timestamp, updated whenever a row successfully syncs
 - Building each individual Supplier Adapter, one at a time, against this interface (§6).
 - **Open, unresolved**: the Admin dashboard widget from `@linearcommerce/product-custom-attributes` (for viewing/editing custom attributes in the Medusa UI) doesn't appear in the compiled admin bundle, despite the plugin being correctly structured and resolvable. Root cause not found — traced through Medusa's plugin-admin-resolution pipeline without a clear answer; reproduces in a real `medusa build`, so not a local-dev artifact. Doesn't affect correctness: the underlying custom-attribute data is independently verified correct at the database level. Worth a focused investigation or an upstream bug report if the Admin UI view becomes a real requirement.
 - **Pending a client decision** (meeting scheduled the day after this spec's implementation was verified): whether to build automated per-supplier adapters at all, or have the business owner's staff populate Supplier Tabs manually. The architecture supports either per-supplier, or a hybrid — see the "manual-entry pivot" discussion recorded in this effort's history. If the client decides against adapters for some/all suppliers, revisit whether the paired `Supplier X`/`X` columns (§5) and the Adapter-Owned/Business-Owned split still earn their complexity for those suppliers, since that split exists specifically to reconcile two independent writers (an automated adapter and a human) — with only one writer, it can simplify.
-- A concrete example Supplier Tab (headers + sample rows) to sanity-check this schema before implementation begins.
 - Deciding how this spec itself gets reviewed/signed off before handoff.

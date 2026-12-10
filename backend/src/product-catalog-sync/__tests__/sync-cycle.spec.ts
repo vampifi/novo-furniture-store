@@ -174,6 +174,26 @@ describe("runSupplierTabSyncCycle", () => {
     ])
   })
 
+  it("blocks a product with an option name but no value, even when it has a single row (issue #29)", async () => {
+    const noValue = makeProduct({
+      productHandle: "side-table",
+      sku: "acm_1",
+      variantOptions: [{ supplierOptionName: "", supplierOptionValue: "", optionName: "Finish", optionValue: "" }],
+    })
+    const otherProduct = makeProduct({ productHandle: "oak-dining-table", sku: "acm_9" })
+    const applyCanonicalProduct = jest.fn().mockResolvedValue({ productId: "prod_9" })
+    const tab = makeTab({
+      adapter: fakeAdapterFor([noValue, otherProduct].map((product) => ({ ok: true as const, product }))),
+      io: fakeIO([], [{}, {}]),
+    })
+
+    const outcome = await runSupplierTabSyncCycle(tab, { applyCanonicalProduct })
+
+    expect(applyCanonicalProduct).toHaveBeenCalledTimes(1)
+    expect(applyCanonicalProduct).toHaveBeenCalledWith([otherProduct])
+    expect(outcome.blockedRows).toEqual([{ anchor: "acm_1", product: noValue, status: '⚠ Option "Finish" has no value' }])
+  })
+
   it("excludes an incomplete-placeholder-SKU row (ADR 0004) from apply, writing back Needs SKU", async () => {
     const product = makeProduct({ sku: "acm_" })
     const applyCanonicalProduct = jest.fn()

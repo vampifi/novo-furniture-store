@@ -9,7 +9,50 @@
 import { ExecArgs } from "@medusajs/framework/types"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { loadServiceAccountConfigFromEnv, createGoogleSheetsClient } from "../lib/google-sheets"
-import { HEADER_ROW, LAST_COLUMN, sampleRow } from "./verify-full-schema-cycle"
+
+// Full canonical schema, one physical column per field - two option slots and three product
+// image slots (so multi-option variants and repeated images are exercised), one slot for
+// customAttributes, to keep this test sheet a manageable width while still exercising every
+// field *kind* (paired, single-column adapter-owned, business-owned, array-as-list).
+const COLUMNS = [
+  "productHandle", "sku", "supplierSku",
+  "supplierTitle", "productTitle", "supplierSubtitle", "subtitle", "supplierDescription", "description",
+  "supplierCost", "retailPrice",
+  "supplierOption1Name", "supplierOption1Value", "option1Name", "option1Value",
+  "supplierOption2Name", "supplierOption2Value", "option2Name", "option2Value",
+  "imageUrl1", "imageUrl2", "imageUrl3", "variantImageUrl",
+  "weight", "length", "width", "height", "hsCode", "originCountry", "midCode", "upc", "ean",
+  "attribute1Key", "attribute1CategoryId", "supplierAttribute1Value", "attribute1Value", "attribute1Visible",
+  "status", "productTags", "productCategories", "collectionId", "typeId", "shippingProfileId", "salesChannel", "discountable",
+] as const
+
+const HEADER_ROW = [
+  "Product Handle", "SKU", "Supplier SKU",
+  "Supplier Title", "Product Title", "Supplier Subtitle", "Subtitle", "Supplier Description", "Description",
+  "Supplier Cost", "Retail Price",
+  "Supplier Option 1 Name", "Supplier Option 1 Value", "Option 1 Name", "Option 1 Value",
+  "Supplier Option 2 Name", "Supplier Option 2 Value", "Option 2 Name", "Option 2 Value",
+  "Image 1 URL", "Image 2 URL", "Image 3 URL", "Variant Image URL",
+  "Weight", "Length", "Width", "Height", "HS Code", "Origin Country", "MID Code", "UPC", "EAN",
+  "Attribute 1 Key", "Attribute 1 Category Id", "Supplier Attribute 1 Value", "Attribute 1 Value", "Attribute 1 Visible",
+  "Status", "Product Tags", "Product Categories", "Collection Id", "Type Id", "Shipping Profile Id", "Sales Channel", "Discountable",
+  "Sync Status", "Last Synced At",
+]
+
+function columnLetter(oneBasedIndex: number): string {
+  let letters = ""
+  for (let n = oneBasedIndex; n > 0; n = Math.floor((n - 1) / 26)) {
+    letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters
+  }
+  return letters
+}
+
+const LAST_COLUMN = columnLetter(HEADER_ROW.length)
+
+/** Builds one positional sheet row from named fields, so sample data can't drift out of column order. */
+function sampleRow(fields: Partial<Record<(typeof COLUMNS)[number], string>>): string[] {
+  return [...COLUMNS.map((column) => fields[column] ?? ""), "", ""]
+}
 
 const TAB_NAME = "Sheet1"
 const CLEARED_ROWS = 30
