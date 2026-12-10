@@ -187,7 +187,7 @@ Instead: a **custom Medusa workflow** composes the official `createProductsWorkf
 | Custom Attribute records | Attribute N Key, Category Id, Value, Visible |
 | Sheet only | Supplier Cost and every other `Supplier X` column, Sync Status, Last Synced At |
 
-Product Category holds a category handle and Sales Channel holds a channel name, because those are what a person types; columns labelled "Id" hold Medusa ids. UPC and EAN must be unique per variant, as Medusa enforces. Blanking a tag, category, image, physical fact, compliance code, Collection Id or Type Id clears it in Medusa; a blank Shipping Profile Id or Sales Channel leaves the existing assignment alone.
+Product Category holds a category handle and Sales Channel holds a channel name, because those are what a person types; columns labelled "Id" hold Medusa ids. UPC and EAN must be unique per variant, as Medusa enforces. A duplicate is reported as `✗ Medusa rejected this product: …` naming the value (#32). Blanking a tag, category, image, physical fact, compliance code, Collection Id or Type Id clears it in Medusa; a blank Shipping Profile Id or Sales Channel leaves the existing assignment alone.
 
 ## 8. Sync Engine Design
 
@@ -239,6 +239,7 @@ One unified `Sync Status` column per row:
 | `⚠ Option "<name>" is blank – every variant of this product needs a value` | A row leaves blank an option its sibling rows fill; the product doesn't sync, others do (#28) |
 | `⚠ Option "<name>" has no value` | A row names an option but gives it no value; the product doesn't sync, others do (#29) |
 | `✗ Supplier SKU "<sku>" appears on N rows` | Rows sharing a Supplier SKU can't be told apart; none of them sync (#30) |
+| `✗ Medusa rejected this product: <reason>` | Medusa refused the apply (e.g. a duplicate UPC/EAN, two variants with the same options, a database error); every row of the product is flagged, other products still sync, and it is retried each cycle (#32) |
 
 Plus a **`Last Synced At`** timestamp, updated whenever a row successfully syncs.
 

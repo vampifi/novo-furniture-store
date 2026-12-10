@@ -12,6 +12,7 @@ import {
 import { hashCanonicalProduct } from "../../row-reconciliation"
 import type { CanonicalProduct } from "../../types"
 import { applyCanonicalProductWorkflow } from "../apply-canonical-product"
+import { createApplyCanonicalProductRunner } from "../run-apply-canonical-product-workflow"
 import { createMedusaReferenceChecker } from "../../trigger-infra/medusa-reference-checker"
 
 jest.setTimeout(120000)
@@ -603,6 +604,22 @@ describe("applyCanonicalProductWorkflow", () => {
           expect(productAttributes).toHaveLength(1)
           expect(productAttributes[0].value).toBe("Oak")
           expect(productAttributes[0].is_visible).toBe(true)
+        })
+      })
+
+      describe("rejections Medusa reports (issue #32)", () => {
+        it("rejects a variant reusing another product's EAN with a reason that names the EAN", async () => {
+          const apply = createApplyCanonicalProductRunner(getContainer())
+          await apply([buildCanonicalProduct({ sku: nextTestSku(), productHandle: "oak-table", ean: "5012345678201" })])
+
+          const reason = await apply([
+            buildCanonicalProduct({ sku: nextTestSku(), productHandle: "pine-table", ean: "5012345678201" }),
+          ]).then(
+            () => "no error",
+            (error: Error) => error.message
+          )
+
+          expect(reason).toContain("5012345678201")
         })
       })
 

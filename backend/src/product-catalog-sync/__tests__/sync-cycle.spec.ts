@@ -228,19 +228,38 @@ describe("runSupplierTabSyncCycle", () => {
     expect(outcome.blockedRows).toEqual([{ anchor: "acm_", product, status: "⚠ Needs SKU" }])
   })
 
-  it("does not mark a product as synced when its Medusa apply call fails, and writes back no status for it", async () => {
-    const product = makeProduct({ sku: "acm_fails" })
-    const failure = new Error("DB write failed")
-    const applyCanonicalProduct = jest.fn().mockRejectedValue(failure)
+  it("flags every row of a product Medusa rejects with the reason, and still syncs other products (issue #32)", async () => {
+    const small = makeProduct({ productHandle: "pine-bookshelf", sku: "acm_small" })
+    const large = makeProduct({ productHandle: "pine-bookshelf", sku: "acm_large" })
+    const other = makeProduct({ productHandle: "oak-dining-table", sku: "acm_other" })
+    const failure = new Error('Product variant with ean: 5012345678201, already exists.')
+    const applyCanonicalProduct = jest.fn(async (rows: CanonicalProduct[]) => {
+      if (rows[0].productHandle === "pine-bookshelf") throw failure
+      return { productId: "prod_other" }
+    })
+    const tab = makeTab({
+      adapter: fakeAdapterFor([small, large, other].map((product) => ({ ok: true as const, product }))),
+      io: fakeIO([], [{}, {}, {}]),
+    })
+
+    const outcome = await runSupplierTabSyncCycle(tab, { applyCanonicalProduct })
+
+    const status = "✗ Medusa rejected this product: Product variant with ean: 5012345678201, already exists."
+    expect(outcome.blockedRows).toEqual([
+      { anchor: "acm_small", product: small, status },
+      { anchor: "acm_large", product: large, status },
+    ])
+    expect(outcome.syncedRows.map(({ product }) => product)).toEqual([other])
+  })
+
+  it("reads the reason from a rejection that isn't an Error, as Medusa's workflow errors aren't (issue #32)", async () => {
+    const product = makeProduct({ sku: "acm_dup" })
+    const applyCanonicalProduct = jest.fn().mockRejectedValue({ message: "Variant with ean 501 already exists", name: "Error" })
     const tab = makeTab({ adapter: fakeAdapterFor([{ ok: true, product }]), io: fakeIO([], [{}]) })
 
     const outcome = await runSupplierTabSyncCycle(tab, { applyCanonicalProduct })
 
-    expect(outcome.syncedRows).toEqual([])
-    expect(outcome.blockedRows).toEqual([])
-    expect(outcome.applyOutcomes).toEqual([
-      { productHandle: "oak-dining-table", result: { outcome: "failed", error: failure } },
-    ])
+    expect(outcome.blockedRows.map(({ status }) => status)).toEqual(["✗ Medusa rejected this product: Variant with ean 501 already exists"])
   })
 
   it("preserves Business-Owned fields from the existing row when merging an edited Adapter row", async () => {

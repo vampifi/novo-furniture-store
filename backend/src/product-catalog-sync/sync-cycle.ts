@@ -152,16 +152,26 @@ export async function runSupplierTabSyncCycle(
     deps.applyCanonicalProduct
   )
 
-  // Only a "applied" outcome gets written back as Synced. A "failed" apply (e.g. a DB error) or a
-  // "skipped" one (shouldn't occur here - applyReadyRows only re-derives readiness from the same
-  // consistencyResults already filtered into readyForMedusaSync - but handled defensively all the
-  // same) intentionally gets no Sync Status text: spec §9 defines status text for every
-  // pre-apply-known state, but not for a post-resolution apply failure. "Never silently cleared"
-  // (spec §8) is satisfied by leaving whatever text is already in that cell from a prior cycle
-  // untouched, rather than this module inventing new vocabulary the spec never specified.
+  // Only an "applied" outcome is written back as Synced. A product Medusa rejected (a duplicate
+  // UPC/EAN, a repeated option combination, a database error) has every row flagged with the
+  // reason (issue #32); it is retried every cycle, so the flag clears once the row is fixed. A
+  // "skipped" outcome shouldn't occur here (applyReadyRows re-derives readiness from the same
+  // consistencyResults) and gets no status.
   const appliedHandles = new Set(
     applyOutcomes.filter((outcome) => outcome.result.outcome === "applied").map((outcome) => outcome.productHandle)
   )
+  const rejectionByHandle = new Map(
+    applyOutcomes.flatMap(({ productHandle, result }) =>
+      result.outcome === "failed" ? [[productHandle, rejectionReason(result.error)] as const] : []
+    )
+  )
+  const blockedByRejection: BlockedSyncStatusRow[] = readyToApply
+    .filter((product) => rejectionByHandle.has(product.productHandle))
+    .map((product) => ({
+      anchor: product.sku,
+      product,
+      status: `✗ Medusa rejected this product: ${rejectionByHandle.get(product.productHandle)}`,
+    }))
 
   const syncedAt = now()
   const syncedRows: SupplierTabSyncedRow[] = readyToApply
@@ -170,7 +180,7 @@ export async function runSupplierTabSyncCycle(
 
   const outcome: SupplierTabSyncOutcome = {
     tabName: tab.name,
-    blockedRows: [...duplicateRows, ...statusResult.blockedRows, ...blockedByReference],
+    blockedRows: [...duplicateRows, ...statusResult.blockedRows, ...blockedByReference, ...blockedByRejection],
     syncedRows,
     unchangedRows: freshProducts.filter(
       (product) => product.supplierSku !== null && !reconciledSupplierSkus.has(product.supplierSku)
@@ -204,4 +214,14 @@ function splitDuplicateSupplierSkus(products: CanonicalProduct[]): {
       status: `✗ Supplier SKU "${product.supplierSku}" appears on ${countBySupplierSku.get(product.supplierSku as string)} rows`,
     })),
   }
+}
+
+/** The reason Medusa gave, as one line fit for a Sync Status cell. */
+function rejectionReason(error: unknown): string {
+  // Medusa's workflow engine rejects with a plain `{ message, ... }` object, not an Error.
+  const message =
+    typeof error === "object" && error !== null && typeof (error as { message?: unknown }).message === "string"
+      ? (error as { message: string }).message
+      : String(error)
+  return message.replace(/\s+/g, " ").trim() || "unknown error"
 }
