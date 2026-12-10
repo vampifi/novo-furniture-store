@@ -216,6 +216,42 @@ describe("Sheet-backed Supplier Tab", () => {
     ])
   })
 
+  it("rejects a blank Retail Price rather than filling it from Supplier Cost (issue #33)", async () => {
+    const [result] = await readProducts(tab([...BASE_HEADER, "Supplier Cost"], { ...BASE_ROW, "Retail Price": "", "Supplier Cost": 40 }))
+
+    expect(result).toEqual({ ok: false, anchor: "s1", error: "Retail Price must be a positive number" })
+  })
+
+  it("seeds only the cells the product uses: not an option's value when its name is -, nor a keyless attribute's value (issue #33)", async () => {
+    const header = [
+      ...BASE_HEADER,
+      "Supplier Option 1 Name", "Supplier Option 1 Value", "Option 1 Name", "Option 1 Value",
+      "Supplier Option 2 Name", "Supplier Option 2 Value", "Option 2 Name", "Option 2 Value",
+      "Attribute 1 Key", "Supplier Attribute 1 Value", "Attribute 1 Value",
+    ]
+    const sheets = createFakeGoogleSheet({
+      Sheet1: tab(header, {
+        ...BASE_ROW,
+        "Supplier Option 1 Name": "Colour", "Supplier Option 1 Value": "Walnut",
+        "Supplier Option 2 Name": "Size", "Supplier Option 2 Value": "Large", "Option 2 Name": "-",
+        "Supplier Attribute 1 Value": "Oak",
+      }),
+    })
+    const io = createSheetSupplierTabIO({ sheets, tabName: "Sheet1", readStoredHashes: noStoredHashes })
+    const [product] = (await passthroughAdapter((await io.readCurrentRows()).rawRows, context)).map(okProduct)
+
+    await io.writeBack({
+      tabName: "Sheet1",
+      syncedRows: [{ product, writeBack: { status: "✓ Synced", lastSyncedAt: new Date("2026-12-10T09:00:00.000Z") } }],
+      unchangedRows: [],
+      blockedRows: [],
+      applyOutcomes: [],
+    })
+
+    const written = Object.fromEntries(header.map((column, i) => [column, sheets.tab("Sheet1")[1][i] ?? ""]))
+    expect(written).toMatchObject({ "Option 1 Name": "Colour", "Option 1 Value": "Walnut", "Option 2 Name": "-", "Option 2 Value": "", "Attribute 1 Value": "" })
+  })
+
   describe("write-back while people edit the Sheet (issue #30)", () => {
     const HEADER = ["Supplier SKU", "SKU", "Product Handle", "Product Title", "Retail Price", "Supplier Subtitle", "Subtitle", "Sync Status", "Last Synced At"]
     const syncedAt = new Date("2026-12-10T09:00:00.000Z")
@@ -276,21 +312,22 @@ describe("Sheet-backed Supplier Tab", () => {
       expect(sheets.tab("Sheet1")).toEqual(moved.map(trimEnd))
     })
 
-    it("writes a row with no Supplier SKU or SKU by position, but never onto a row that has one", async () => {
+    it("writes a row with no Supplier SKU or SKU where it now is, but not once it has been edited (issue #33)", async () => {
       const noKeys = { "Retail Price": 10 }
       const failed = () => ({ anchor: "batch position #1", product: null, status: "✗ Product Title is required" })
+      const statuses = (sheets: ReturnType<typeof createFakeGoogleSheet>) =>
+        sheets.tab("Sheet1").map((cells) => cells[HEADER.indexOf("Sync Status")] ?? "")
 
-      const untouched = await startCycle(tab(HEADER, row("s1"), noKeys))
-      await untouched.io.writeBack({ tabName: "Sheet1", syncedRows: [], unchangedRows: [], blockedRows: [failed()], applyOutcomes: [] })
-      expect(untouched.sheets.tab("Sheet1")[2][HEADER.indexOf("Sync Status")]).toBe("✗ Product Title is required")
+      const moved = await startCycle(tab(HEADER, row("s1"), noKeys))
+      const [header, ...rows] = moved.sheets.tab("Sheet1")
+      moved.sheets.setTab("Sheet1", [header, ["s0"], ...rows]) // a keyed row inserted above both
+      await moved.io.writeBack({ tabName: "Sheet1", syncedRows: [], unchangedRows: [], blockedRows: [failed()], applyOutcomes: [] })
+      expect(statuses(moved.sheets)).toEqual(["Sync Status", "", "", "✗ Product Title is required"])
 
-      const shifted = await startCycle(tab(HEADER, row("s1"), noKeys))
-      const [header, ...rows] = shifted.sheets.tab("Sheet1")
-      shifted.sheets.setTab("Sheet1", [header, ["s0"], ...rows]) // a keyed row inserted above both
-      await shifted.io.writeBack({ tabName: "Sheet1", syncedRows: [], unchangedRows: [], blockedRows: [failed()], applyOutcomes: [] })
-      expect(shifted.sheets.tab("Sheet1").map((cells) => cells[HEADER.indexOf("Sync Status")] ?? "")).toEqual(
-        ["Sync Status", "", "", ""]
-      )
+      const edited = await startCycle(tab(HEADER, row("s1"), noKeys))
+      edited.sheets.setTab("Sheet1", [...edited.sheets.tab("Sheet1").slice(0, 2), ["", "", "", "Now titled", 10]])
+      await edited.io.writeBack({ tabName: "Sheet1", syncedRows: [], unchangedRows: [], blockedRows: [failed()], applyOutcomes: [] })
+      expect(statuses(edited.sheets)).toEqual(["Sync Status", "", ""])
     })
 
     it("writes a duplicate Supplier SKU's status to every row that has it", async () => {
@@ -308,6 +345,14 @@ describe("Sheet-backed Supplier Tab", () => {
       expect(sheets.tab("Sheet1").map((cells) => cells[HEADER.indexOf("Sync Status")] ?? "")).toEqual(["Sync Status", status, status, ""])
     })
 
+    it("reports how many cells it wrote: none when every row already says ✓ Synced (issue #33)", async () => {
+      const { io, products } = await startCycle(tab(HEADER, row("s1", { "Sync Status": "✓ Synced" }), row("s2")))
+      const outcome = (unchangedRows: typeof products) => ({ tabName: "Sheet1", syncedRows: [], unchangedRows, blockedRows: [], applyOutcomes: [] })
+
+      expect(await io.writeBack(outcome([products[0]]))).toBe(0)
+      expect(await io.writeBack(outcome(products))).toBe(1)
+    })
+
     it("marks a row that already matches Medusa as synced, keeping its Last Synced At", async () => {
       const stale = { "Sync Status": "⚠ Option \"Size\" is blank", "Last Synced At": "2026-11-12T12:50:20.000Z" }
       const { sheets, io, products } = await startCycle(tab(HEADER, row("s1", { SKU: "man_s1", ...stale })))
@@ -316,6 +361,29 @@ describe("Sheet-backed Supplier Tab", () => {
 
       const [cells] = sheets.tab("Sheet1").slice(1)
       expect([cells[HEADER.indexOf("Sync Status")], cells[HEADER.indexOf("Last Synced At")]]).toEqual(["✓ Synced", "2026-11-12T12:50:20.000Z"])
+    })
+
+    it("finds a row with no Supplier SKU or SKU by its contents, even after a row is inserted above it (issue #33)", async () => {
+      const keyless = { "Product Title": "Half-entered table", "Retail Price": 20 }
+      const { sheets, io, products } = await startCycle(tab(HEADER, row("s1"), keyless))
+      const [header, ...rows] = sheets.tab("Sheet1")
+      sheets.setTab("Sheet1", [header, ["", "", "", "Another half-entered table", 30], ...rows]) // a keyless row inserted above both
+      const needsSku = products[1]
+
+      await io.writeBack({
+        tabName: "Sheet1",
+        syncedRows: [],
+        unchangedRows: [],
+        blockedRows: [{ anchor: needsSku.sku, product: needsSku, status: "⚠ Needs SKU" }],
+        applyOutcomes: [],
+      })
+
+      expect(sheets.tab("Sheet1").map((cells) => [cells[HEADER.indexOf("Product Title")], cells[HEADER.indexOf("Sync Status")] ?? ""])).toEqual([
+        ["Product Title", "Sync Status"],
+        ["Another half-entered table", ""],
+        ["Table s1", ""],
+        ["Half-entered table", "⚠ Needs SKU"],
+      ])
     })
   })
 })

@@ -12,6 +12,7 @@ import { JWT } from "google-auth-library"
 import { google } from "googleapis"
 import { loadServiceAccountConfigFromEnv, createGoogleSheetsClient } from "../lib/google-sheets"
 import type { GoogleSheetsServiceAccountConfig } from "../lib/google-sheets"
+import { seedingNoteFor } from "../product-catalog-sync/sheet-tab/seeded-columns"
 
 // Full canonical schema, one physical column per field - two option slots and three product
 // image slots (so multi-option variants and repeated images are exercised), one slot for
@@ -118,26 +119,12 @@ const buildSampleRows = (references: Record<string, string>) => [
   sampleRow({ ...sideTable, supplierSku: "sku-303", supplierCost: "60", retailPrice: "109.00", supplierOption1Value: "Large", productTitle: "Side Table XL" }),
 ]
 
-/**
- * The hover note on each header whose blank cells are filled from the supplier's column (Seeding),
- * explaining the Deliberate Blank `-` (ADR 0007). The poller never touches headers; only this
- * setup does.
- */
-function seedingNote(header: string): string | null {
-  if (header === "Product Title") return "Blank cells are filled from Supplier Title. A product always needs a title."
-  if (/^Option \d+ Name$/.test(header)) return "Type - to leave this option off for this row. Blank cells are filled from the supplier's columns."
-  if (["Subtitle", "Description", "Retail Price"].includes(header) || /^Option \d+ Value$/.test(header) || /^Attribute \d+ Value$/.test(header)) {
-    return "Type - to leave this empty on purpose. Blank cells are filled from the supplier's column."
-  }
-  return null
-}
-
 async function writeHeaderNotes(config: GoogleSheetsServiceAccountConfig): Promise<number> {
   const auth = new JWT({ email: config.clientEmail, key: config.privateKey, scopes: ["https://www.googleapis.com/auth/spreadsheets"] })
   const api = google.sheets({ version: "v4", auth }).spreadsheets
   const { data } = await api.get({ spreadsheetId: config.spreadsheetId, fields: "sheets.properties" })
   const sheetId = data.sheets?.find((sheet) => sheet.properties?.title === TAB_NAME)?.properties?.sheetId
-  const notes = HEADER_ROW.map((header, column) => ({ column, note: seedingNote(header) })).filter(({ note }) => note !== null)
+  const notes = HEADER_ROW.map((header, column) => ({ column, note: seedingNoteFor(header) })).filter(({ note }) => note !== null)
   await api.batchUpdate({
     spreadsheetId: config.spreadsheetId,
     requestBody: {

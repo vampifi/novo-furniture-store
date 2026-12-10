@@ -8,6 +8,7 @@
  * The same mapping also rebuilds `existingRows` from the Sheet (ADR 0006).
  */
 import { isNonEmptyString, isPositiveNumber } from "../validation"
+import { cellText, seededValue } from "./seeded-columns"
 import type { AdapterRowResult, CanonicalProduct, RawRow, SupplierAdapter } from "../types"
 
 export const passthroughAdapter: SupplierAdapter = async (rows) =>
@@ -16,11 +17,12 @@ export const passthroughAdapter: SupplierAdapter = async (rows) =>
 export function rowToCanonicalProduct(row: RawRow, anchor: string): AdapterRowResult {
   const supplierSku = str(row["supplier sku"])
 
-  const productTitle = seeded(row["product title"], row["supplier title"])
+  const productTitle = seededValue(row, "product title")
   if (!productTitle) {
     return { ok: false, anchor, error: "Product Title is required" }
   }
-  const retailPrice = isDeliberateBlank(row["retail price"]) ? null : num(row["retail price"]) ?? num(row["supplier cost"])
+  // Never seeded from Supplier Cost: the selling price is always the business owner's decision (#33).
+  const retailPrice = num(row["retail price"])
   if (retailPrice === null) {
     return { ok: false, anchor, error: "Retail Price must be a positive number" }
   }
@@ -35,15 +37,15 @@ export function rowToCanonicalProduct(row: RawRow, anchor: string): AdapterRowRe
     supplierTitle: str(row["supplier title"]) ?? productTitle,
     productTitle,
     supplierSubtitle: str(row["supplier subtitle"]),
-    subtitle: seeded(row.subtitle, row["supplier subtitle"]),
+    subtitle: seededValue(row, "subtitle"),
     supplierDescription: str(row["supplier description"]),
-    description: seeded(row.description, row["supplier description"]),
+    description: seededValue(row, "description"),
     supplierCost: num(row["supplier cost"]),
     retailPrice,
     variantOptions: slotsWith(row, /^option (\d+) name$/).flatMap((slot) => {
       const supplierName = str(row[`supplier option ${slot} name`])
       const supplierValue = str(row[`supplier option ${slot} value`])
-      const name = seeded(row[`option ${slot} name`], supplierName)
+      const name = seededValue(row, `option ${slot} name`)
       if (!name) {
         return []
       }
@@ -52,7 +54,7 @@ export function rowToCanonicalProduct(row: RawRow, anchor: string): AdapterRowRe
           supplierOptionName: supplierName ?? "",
           supplierOptionValue: supplierValue ?? "",
           optionName: name,
-          optionValue: seeded(row[`option ${slot} value`], supplierValue) ?? "",
+          optionValue: seededValue(row, `option ${slot} value`) ?? "",
         },
       ]
     }),
@@ -81,7 +83,7 @@ export function rowToCanonicalProduct(row: RawRow, anchor: string): AdapterRowRe
           attributeKey,
           attributeCategoryId: str(row[`attribute ${slot} category id`]) ?? "",
           supplierAttributeValue: supplierValue ?? "",
-          attributeValue: seeded(row[`attribute ${slot} value`], supplierValue) ?? "",
+          attributeValue: seededValue(row, `attribute ${slot} value`) ?? "",
           attributeVisible: isBlank(visible) ? true : bool(visible),
         },
       ]
@@ -112,23 +114,10 @@ function slotsWith(row: RawRow, pattern: RegExp): number[] {
     .sort((a, b) => a - b)
 }
 
-/** A Business-Owned Field marked `-`: left empty on purpose, so Seeding never fills it (ADR 0007). */
-function isDeliberateBlank(v: RawRow[string] | undefined): boolean {
-  return typeof v === "string" && v.trim() === "-"
-}
-
-/** Seeding: a Business-Owned Field's own value, or its supplier counterpart's when it is blank. */
-function seeded(business: RawRow[string] | undefined, supplier: RawRow[string] | undefined): string | null {
-  return isDeliberateBlank(business) ? null : str(business) ?? str(supplier)
-}
-
 function isBlank(v: RawRow[string] | undefined): boolean {
   return v === null || v === undefined
 }
-function str(v: RawRow[string] | undefined): string | null {
-  if (typeof v === "number") return String(v)
-  return isNonEmptyString(v) ? v : null
-}
+const str = cellText
 function num(v: RawRow[string] | undefined): number | null {
   const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : null
   return n !== null && isPositiveNumber(n) ? n : null

@@ -17,7 +17,7 @@
 import type { FindUnresolvedReferences } from "./sync-cycle"
 import { runSupplierTabSyncCycle } from "./sync-cycle"
 import type { ApplyCanonicalProductForGroup } from "./apply-ready-rows"
-import type { SupplierTabDefinition, SupplierTabSyncOutcome } from "./sync-cycle"
+import type { SupplierTabDefinition, SupplierTabSyncResult } from "./sync-cycle"
 
 /** Which Supplier Tab(s) a trigger should run a cycle for (spec §8: "scopable to one Supplier
  * Tab or all of them"). */
@@ -44,7 +44,7 @@ export interface TriggerSyncCycleDeps {
 }
 
 export type SyncCycleTriggerResult =
-  | { tabName: string; outcome: "completed"; result: SupplierTabSyncOutcome }
+  | { tabName: string; outcome: "completed"; result: SupplierTabSyncResult }
   | { tabName: string; outcome: "skipped-overlap" }
   | { tabName: string; outcome: "unknown-tab" }
   | { tabName: string; outcome: "failed"; error: unknown }

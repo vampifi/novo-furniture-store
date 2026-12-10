@@ -12,6 +12,7 @@ import type { ExistingSheetRow } from "../row-reconciliation"
 import type { SupplierTabIO } from "../sync-cycle"
 import type { CanonicalProduct, RawRow } from "../types"
 import { rowToCanonicalProduct } from "./passthrough-adapter"
+import { seedFor } from "./seeded-columns"
 
 export type SheetsReadWrite = Pick<GoogleSheetsClient, "batchRead" | "batchWrite">
 
@@ -56,25 +57,6 @@ function checkHeader(tabName: string, keys: string[]): void {
   }
 }
 
-/**
- * The supplier column each seeded Business-Owned column is filled from when blank (Seeding).
- * SKU and Product Handle are derived instead, so they come from the product itself.
- */
-function seedSourceKey(key: string): string | null {
-  const fixed: Record<string, string> = {
-    "product title": "supplier title",
-    subtitle: "supplier subtitle",
-    description: "supplier description",
-    "retail price": "supplier cost",
-  }
-  if (fixed[key]) return fixed[key]
-  const option = /^option (\d+) (name|value)$/.exec(key)
-  if (option) return `supplier option ${option[1]} ${option[2]}`
-  const attribute = /^attribute (\d+) value$/.exec(key)
-  if (attribute) return `supplier attribute ${attribute[1]} value`
-  return null
-}
-
 const SYNCED_STATUS = "✓ Synced"
 
 type ReadRow = { sheetRow: number; raw: RawRow }
@@ -103,22 +85,43 @@ export function createSheetSupplierTabIO({ sheets, tabName, readStoredHashes }: 
     return found.length === 1 ? found[0] : undefined
   }
 
-  const findByAnchor = (rows: ReadRow[], anchor: string): ReadRow | undefined => {
-    const batchPosition = /^batch position #(\d+)$/.exec(anchor)
-    return batchPosition ? rows[Number(batchPosition[1])] : rows.find(({ raw }) => raw["supplier sku"] === anchor)
-  }
+  /** Where a row the cycle read is now: the read row (for Seeding sources) and the current rows holding it. */
+  type Located = { read: ReadRow | undefined; now: ReadRow[] }
 
   /**
-   * A row with neither Supplier SKU nor SKU can only be found by position: the row now at the same
-   * sheet row, provided it still has neither, so a status never lands on someone else's row. A
-   * row that does have one is found by it, as any other row is.
+   * A row with neither Supplier SKU nor SKU is found by its contents (ignoring the cells the sync
+   * writes), so it is still found after an insert above it moves it, and an edited one is left for
+   * the next cycle rather than risk writing onto someone else's row (#33).
    */
-  const findReadRowNow = (rows: ReadRow[], read: ReadRow): ReadRow | undefined => {
-    const hasKey = ({ raw }: ReadRow) => raw["supplier sku"] !== null || raw.sku !== null
-    if (read.raw["supplier sku"] !== null) return rows.find(({ raw }) => raw["supplier sku"] === read.raw["supplier sku"])
-    if (read.raw.sku !== null) return rows.find(({ raw }) => raw.sku === read.raw.sku)
-    const now = rows.find(({ sheetRow }) => sheetRow === read.sheetRow)
-    return now && !hasKey(now) ? now : undefined
+  const locateKeyless = (read: ReadRow | undefined, current: ReadRow[]): Located => ({
+    read,
+    now: read ? current.filter((row) => !hasKey(row) && sameContent(row, read)) : [],
+  })
+
+  const locateProduct = (product: CanonicalProduct, current: ReadRow[]): Located => {
+    if (findAllByProduct(readRows, product).length > 0) {
+      return { read: findByProduct(readRows, product), now: findAllByProduct(current, product) }
+    }
+    // A keyless row: no key to look it up by, so find the read row this product came from.
+    const productText = JSON.stringify(product)
+    const read = readRows.find((row) => {
+      if (hasKey(row)) return false
+      const mapped = rowToCanonicalProduct(row.raw, "")
+      return mapped.ok && JSON.stringify(mapped.product) === productText
+    })
+    return locateKeyless(read, current)
+  }
+
+  /** A row the adapter rejected, by its anchor: its Supplier SKU, or its position in the read (spec §6). */
+  const locateAnchor = (anchor: string, current: ReadRow[]): Located => {
+    const batchPosition = /^batch position #(\d+)$/.exec(anchor)
+    if (!batchPosition) {
+      const matching = (rows: ReadRow[]) => rows.filter(({ raw }) => raw["supplier sku"] === anchor)
+      return { read: matching(readRows)[0], now: matching(current) }
+    }
+    const read = readRows[Number(batchPosition[1])]
+    if (read?.raw.sku != null) return { read, now: current.filter(({ raw }) => raw.sku === read.raw.sku) }
+    return locateKeyless(read, current)
   }
 
   const cell = (sheetRow: number, header: string, value: CellValue): SheetRangeValues => ({
@@ -133,11 +136,7 @@ export function createSheetSupplierTabIO({ sheets, tabName, readStoredHashes }: 
   const seededCells = (read: ReadRow, current: ReadRow, product: CanonicalProduct): SheetRangeValues[] =>
     keys.flatMap((key) => {
       if (read.raw[key] !== null || current.raw[key] !== null) return []
-      const value =
-        key === "sku" ? product.sku : key === "product handle" ? product.productHandle : (() => {
-          const source = seedSourceKey(key)
-          return source ? read.raw[source] ?? null : null
-        })()
+      const value = key === "sku" ? product.sku : key === "product handle" ? product.productHandle : seedFor(read.raw, key)
       return value === null || value === undefined ? [] : [cell(current.sheetRow, key, value)]
     })
 
@@ -173,29 +172,23 @@ export function createSheetSupplierTabIO({ sheets, tabName, readStoredHashes }: 
       const writes: SheetRangeValues[] = []
 
       for (const blocked of outcome.blockedRows) {
-        if (!blocked.product) {
-          const read = findByAnchor(readRows, blocked.anchor)
-          const now = read && findReadRowNow(current.rows, read)
-          if (now) writes.push(cell(now.sheetRow, "Sync Status", blocked.status))
-          continue
-        }
-        const read = findByProduct(readRows, blocked.product)
-        const now = findAllByProduct(current.rows, blocked.product)
+        const { read, now } = blocked.product
+          ? locateProduct(blocked.product, current.rows)
+          : locateAnchor(blocked.anchor, current.rows)
         // Rows that can't be told apart get the status only: seeding one row's values into all of them would be a guess.
-        if (read && now.length === 1) {
+        if (read && blocked.product && now.length === 1) {
           writes.push(cell(now[0].sheetRow, "Sync Status", blocked.status), ...seededCells(read, now[0], blocked.product))
         } else {
           writes.push(...now.map((row) => cell(row.sheetRow, "Sync Status", blocked.status)))
         }
       }
       for (const synced of outcome.syncedRows) {
-        const read = findByProduct(readRows, synced.product)
-        const now = findByProduct(current.rows, synced.product)
-        if (!read || !now) continue
+        const { read, now } = locateProduct(synced.product, current.rows)
+        if (!read || now.length !== 1) continue
         writes.push(
-          cell(now.sheetRow, "Sync Status", synced.writeBack.status),
-          cell(now.sheetRow, "Last Synced At", synced.writeBack.lastSyncedAt.toISOString()),
-          ...seededCells(read, now, synced.product)
+          cell(now[0].sheetRow, "Sync Status", synced.writeBack.status),
+          cell(now[0].sheetRow, "Last Synced At", synced.writeBack.lastSyncedAt.toISOString()),
+          ...seededCells(read, now[0], synced.product)
         )
       }
 
@@ -210,8 +203,21 @@ export function createSheetSupplierTabIO({ sheets, tabName, readStoredHashes }: 
       if (writes.length > 0) {
         await sheets.batchWrite(writes)
       }
+      return writes.length
     },
   }
+}
+
+const WRITTEN_BY_SYNC = new Set(["sync status", "last synced at"])
+
+function hasKey({ raw }: ReadRow): boolean {
+  return raw["supplier sku"] !== null || raw.sku !== null
+}
+
+/** Whether two rows hold the same values, ignoring the cells the sync itself writes. */
+function sameContent(a: ReadRow, b: ReadRow): boolean {
+  const keys = new Set([...Object.keys(a.raw), ...Object.keys(b.raw)].filter((key) => !WRITTEN_BY_SYNC.has(key)))
+  return [...keys].every((key) => (a.raw[key] ?? null) === (b.raw[key] ?? null))
 }
 
 /** Write-back refused because the header row changed after the cycle read it (ADR 0007). */

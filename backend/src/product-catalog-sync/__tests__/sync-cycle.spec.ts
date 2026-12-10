@@ -67,7 +67,7 @@ function fakeAdapterFor(results: AdapterRowResult[]): SupplierAdapter {
 function fakeIO(existingRows: ExistingSheetRow[] = [], rawRows: RawRow[] = []): SupplierTabIO & { writeBack: jest.Mock } {
   return {
     readCurrentRows: jest.fn().mockResolvedValue({ existingRows, rawRows }),
-    writeBack: jest.fn().mockResolvedValue(undefined),
+    writeBack: jest.fn().mockResolvedValue(0),
   }
 }
 
@@ -97,10 +97,12 @@ describe("runSupplierTabSyncCycle", () => {
       blockedRows: [],
       syncedRows: [{ product, writeBack: { status: "✓ Synced", lastSyncedAt: syncedAt } }],
       unchangedRows: [],
+      cellsWritten: 0,
       applyOutcomes: [{ productHandle: "oak-dining-table", result: { outcome: "applied", productId: "prod_1" } }],
     })
+    const { cellsWritten, ...writtenOutcome } = outcome
     expect(io.writeBack).toHaveBeenCalledTimes(1)
-    expect(io.writeBack).toHaveBeenCalledWith(outcome)
+    expect(io.writeBack).toHaveBeenCalledWith(writtenOutcome)
   })
 
   it("writes back an Adapter-level failure's status verbatim without calling applyCanonicalProduct", async () => {
@@ -250,6 +252,35 @@ describe("runSupplierTabSyncCycle", () => {
       { anchor: "acm_large", product: large, status },
     ])
     expect(outcome.syncedRows.map(({ product }) => product)).toEqual([other])
+  })
+
+  it("reports how many cells write-back changed, so a quiet cycle can be told apart from a busy one (issue #33)", async () => {
+    const io = fakeIO()
+    io.writeBack.mockResolvedValue(3)
+
+    const outcome = await runSupplierTabSyncCycle(makeTab({ io }), { applyCanonicalProduct: jest.fn() })
+
+    expect(outcome.cellsWritten).toBe(3)
+  })
+
+  it("counts a row the adapter rejected when checking for a duplicate Supplier SKU (issue #33)", async () => {
+    const good = makeProduct({ sku: "acm_good", supplierSku: "SUP-9" })
+    const tab = makeTab({
+      adapter: fakeAdapterFor([
+        { ok: true, product: good },
+        { ok: false, anchor: "SUP-9", error: "Product Title is required" },
+      ]),
+      io: fakeIO([], [{}, {}]),
+    })
+
+    const outcome = await runSupplierTabSyncCycle(tab, { applyCanonicalProduct: jest.fn() })
+
+    const status = '✗ Supplier SKU "SUP-9" appears on 2 rows'
+    expect(outcome.blockedRows).toEqual([
+      { anchor: "acm_good", product: good, status },
+      { anchor: "SUP-9", product: null, status },
+    ])
+    expect(outcome.applyOutcomes).toEqual([])
   })
 
   it("reads the reason from a rejection that isn't an Error, as Medusa's workflow errors aren't (issue #32)", async () => {

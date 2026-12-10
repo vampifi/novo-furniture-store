@@ -26,7 +26,7 @@ import { checkProductLevelFieldConsistency } from "./product-level-consistency"
 import { reconcileSupplierTabRows } from "./row-reconciliation"
 import type { ExistingSheetRow } from "./row-reconciliation"
 import { buildSyncedWriteBack, resolveSyncStatusForCycle } from "./sync-status"
-import type { BlockedSyncStatusRow, SyncedWriteBack } from "./sync-status"
+import type { BlockedSyncStatusRow, FailedAdapterRowResult, SyncedWriteBack } from "./sync-status"
 import type { AdapterContext, AdapterRowResult, CanonicalProduct, RawRow, SupplierAdapter } from "./types"
 
 /** One row whose Medusa apply succeeded this cycle - ready for its Sheet write-back. */
@@ -48,13 +48,12 @@ export interface SupplierTabSyncOutcome {
    * is put back to what Medusa holds (issue #30).
    */
   unchangedRows: CanonicalProduct[]
-  /** The raw per-product apply results, for logging/observability - not all "applied" entries
-   * necessarily end up in `syncedRows` by handle; this is kept for operational visibility of
-   * "skipped"/"failed" outcomes the Sheet write-back intentionally says nothing about (spec §9
-   * defines no Sync Status text for a post-resolution apply failure - see sync-cycle.ts's own
-   * handling below). */
+  /** The raw per-product apply results, for logging. A "failed" one is also in `blockedRows` (#32). */
   applyOutcomes: ApplyReadyRowsOutcome[]
 }
+
+/** A finished cycle: its outcome, and how many Sheet cells write-back changed (0 for a quiet cycle). */
+export type SupplierTabSyncResult = SupplierTabSyncOutcome & { cellsWritten: number }
 
 /**
  * The per-tab I/O seam this module depends on but doesn't implement: reading a tab's current
@@ -65,7 +64,8 @@ export interface SupplierTabSyncOutcome {
  */
 export interface SupplierTabIO {
   readCurrentRows(): Promise<{ existingRows: ExistingSheetRow[]; rawRows: RawRow[] }>
-  writeBack(outcome: SupplierTabSyncOutcome): Promise<void>
+  /** Writes the outcome back, resolving to the number of cells it changed. */
+  writeBack(outcome: SupplierTabSyncOutcome): Promise<number>
 }
 
 /** One Supplier Tab's full configuration: what to read, how to translate it, where to write it. */
@@ -109,15 +109,15 @@ function isOkAdapterResult(result: AdapterRowResult): result is Extract<AdapterR
 export async function runSupplierTabSyncCycle(
   tab: SupplierTabDefinition,
   deps: RunSupplierTabSyncCycleDeps
-): Promise<SupplierTabSyncOutcome> {
+): Promise<SupplierTabSyncResult> {
   const now = deps.now ?? (() => new Date())
 
   const { existingRows, rawRows } = await tab.io.readCurrentRows()
   const adapterResults = await tab.adapter(rawRows, tab.context)
 
-  const failedRows = adapterResults.filter(isFailedAdapterResult)
-  const { uniqueProducts: freshProducts, duplicateRows } = splitDuplicateSupplierSkus(
-    adapterResults.filter(isOkAdapterResult).map((result) => result.product)
+  const { uniqueProducts: freshProducts, failedRows, duplicateRows } = splitDuplicateSupplierSkus(
+    adapterResults.filter(isOkAdapterResult).map((result) => result.product),
+    adapterResults.filter(isFailedAdapterResult)
   )
 
   const { rowsToWriteBack, rowsNeedingMedusaSync } = reconcileSupplierTabRows(existingRows, freshProducts)
@@ -188,31 +188,42 @@ export async function runSupplierTabSyncCycle(
     applyOutcomes,
   }
 
-  await tab.io.writeBack(outcome)
+  const cellsWritten = await tab.io.writeBack(outcome)
 
-  return outcome
+  return { ...outcome, cellsWritten }
 }
 
 /**
  * Rows sharing a Supplier SKU can't be told apart, by reconciliation or by write-back, so every
  * one of them is blocked rather than one silently winning (ADR 0007).
  */
-function splitDuplicateSupplierSkus(products: CanonicalProduct[]): {
+function splitDuplicateSupplierSkus(
+  products: CanonicalProduct[],
+  failed: FailedAdapterRowResult[]
+): {
   uniqueProducts: CanonicalProduct[]
+  failedRows: FailedAdapterRowResult[]
   duplicateRows: BlockedSyncStatusRow[]
 } {
+  // A rejected row is anchored to its Supplier SKU when it has one (anchorForRow), so it counts too.
+  const failedSupplierSku = ({ anchor }: FailedAdapterRowResult) => (anchor.startsWith("batch position #") ? null : anchor)
   const countBySupplierSku = new Map<string, number>()
-  for (const { supplierSku } of products) {
+  for (const supplierSku of [...products.map((product) => product.supplierSku), ...failed.map(failedSupplierSku)]) {
     if (supplierSku !== null) countBySupplierSku.set(supplierSku, (countBySupplierSku.get(supplierSku) ?? 0) + 1)
   }
-  const isDuplicate = ({ supplierSku }: CanonicalProduct) => supplierSku !== null && (countBySupplierSku.get(supplierSku) ?? 0) > 1
+  const isDuplicate = (supplierSku: string | null) => supplierSku !== null && (countBySupplierSku.get(supplierSku) ?? 0) > 1
+  const status = (supplierSku: string) => `✗ Supplier SKU "${supplierSku}" appears on ${countBySupplierSku.get(supplierSku)} rows`
+  const duplicateFailedSkus = [...new Set(failed.map(failedSupplierSku).filter(isDuplicate))] as string[]
   return {
-    uniqueProducts: products.filter((product) => !isDuplicate(product)),
-    duplicateRows: products.filter(isDuplicate).map((product) => ({
-      anchor: product.sku,
-      product,
-      status: `✗ Supplier SKU "${product.supplierSku}" appears on ${countBySupplierSku.get(product.supplierSku as string)} rows`,
-    })),
+    uniqueProducts: products.filter((product) => !isDuplicate(product.supplierSku)),
+    failedRows: failed.filter((row) => !isDuplicate(failedSupplierSku(row))),
+    duplicateRows: [
+      ...products
+        .filter((product) => isDuplicate(product.supplierSku))
+        .map((product) => ({ anchor: product.sku, product, status: status(product.supplierSku as string) })),
+      // One entry per Supplier SKU: write-back puts it on every row that has it.
+      ...duplicateFailedSkus.map((supplierSku) => ({ anchor: supplierSku, product: null, status: status(supplierSku) })),
+    ],
   }
 }
 
