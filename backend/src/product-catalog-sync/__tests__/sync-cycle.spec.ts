@@ -51,6 +51,8 @@ function makeProduct(overrides: Partial<CanonicalProduct> = {}): CanonicalProduc
     shippingProfileId: null,
     salesChannel: null,
     discountable: true,
+    // Each row has its own Supplier SKU, as in a real tab: rows sharing one are blocked (issue #30).
+    ...(overrides.sku && !("supplierSku" in overrides) ? { supplierSku: `SUP-${overrides.sku}` } : {}),
     ...overrides,
   }
 }
@@ -94,6 +96,7 @@ describe("runSupplierTabSyncCycle", () => {
       tabName: "SupplierA",
       blockedRows: [],
       syncedRows: [{ product, writeBack: { status: "✓ Synced", lastSyncedAt: syncedAt } }],
+      unchangedRows: [],
       applyOutcomes: [{ productHandle: "oak-dining-table", result: { outcome: "applied", productId: "prod_1" } }],
     })
     expect(io.writeBack).toHaveBeenCalledTimes(1)
@@ -192,6 +195,26 @@ describe("runSupplierTabSyncCycle", () => {
     expect(applyCanonicalProduct).toHaveBeenCalledTimes(1)
     expect(applyCanonicalProduct).toHaveBeenCalledWith([otherProduct])
     expect(outcome.blockedRows).toEqual([{ anchor: "acm_1", product: noValue, status: '⚠ Option "Finish" has no value' }])
+  })
+
+  it("blocks every row sharing a Supplier SKU, applying neither, while other products still sync (issue #30)", async () => {
+    const first = makeProduct({ productHandle: "oak-table", sku: "acm_1", supplierSku: "DUP-1" })
+    const second = makeProduct({ productHandle: "pine-table", sku: "acm_2", supplierSku: "DUP-1" })
+    const otherProduct = makeProduct({ productHandle: "side-table", sku: "acm_9", supplierSku: "OK-9" })
+    const applyCanonicalProduct = jest.fn().mockResolvedValue({ productId: "prod_9" })
+    const tab = makeTab({
+      adapter: fakeAdapterFor([first, second, otherProduct].map((product) => ({ ok: true as const, product }))),
+      io: fakeIO([], [{}, {}, {}]),
+    })
+
+    const outcome = await runSupplierTabSyncCycle(tab, { applyCanonicalProduct })
+
+    expect(applyCanonicalProduct).toHaveBeenCalledTimes(1)
+    expect(applyCanonicalProduct).toHaveBeenCalledWith([otherProduct])
+    expect(outcome.blockedRows).toEqual([
+      { anchor: "acm_1", product: first, status: '✗ Supplier SKU "DUP-1" appears on 2 rows' },
+      { anchor: "acm_2", product: second, status: '✗ Supplier SKU "DUP-1" appears on 2 rows' },
+    ])
   })
 
   it("excludes an incomplete-placeholder-SKU row (ADR 0004) from apply, writing back Needs SKU", async () => {
@@ -334,6 +357,16 @@ describe("runSupplierTabSyncCycle", () => {
       const { applyCanonicalProduct } = await runCycle([existingRow(a), existingRow(b)], [a, b])
 
       expect(applyCanonicalProduct).not.toHaveBeenCalled()
+    })
+
+    it("reports rows that already match Medusa, so their Sync Status can be confirmed (issue #30)", async () => {
+      const [a, b] = [bookcaseRow("A"), bookcaseRow("B")]
+      const other = makeProduct({ productHandle: "side-table", sku: "acm_new" })
+
+      const { outcome } = await runCycle([existingRow(a), existingRow(b)], [a, b, other])
+
+      expect(outcome.unchangedRows).toEqual([a, b])
+      expect(outcome.syncedRows.map(({ product }) => product)).toEqual([other])
     })
   })
 

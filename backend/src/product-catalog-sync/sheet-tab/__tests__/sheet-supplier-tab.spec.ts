@@ -19,6 +19,12 @@ async function readProducts(grid: CellValue[][]) {
   return passthroughAdapter(rawRows, context)
 }
 
+const trimEnd = (cells: CellValue[]) => {
+  let end = cells.length
+  while (end > 0 && (cells[end - 1] === "" || cells[end - 1] === null)) end--
+  return cells.slice(0, end)
+}
+
 const okProduct = (result: { ok: boolean }) => (result as { ok: true; product: CanonicalProduct }).product
 
 describe("Sheet-backed Supplier Tab", () => {
@@ -198,6 +204,7 @@ describe("Sheet-backed Supplier Tab", () => {
     await io.writeBack({
       tabName: "Sheet1",
       syncedRows: [{ product: okProduct(synced), writeBack: { status: "✓ Synced", lastSyncedAt: syncedAt } }],
+      unchangedRows: [],
       blockedRows: [{ anchor: (failed as { anchor: string }).anchor, product: null, status: "✗ Product Title is required" }],
       applyOutcomes: [],
     })
@@ -207,5 +214,108 @@ describe("Sheet-backed Supplier Tab", () => {
       ["call supplier", "✓ Synced", "Solid timber", "Solid timber", 10, 4, "Oak", "s1", "2026-12-10T09:00:00.000Z", "man_s1", "oak"],
       ["", "✗ Product Title is required", "", "", "", 4, "", "s2"],
     ])
+  })
+
+  describe("write-back while people edit the Sheet (issue #30)", () => {
+    const HEADER = ["Supplier SKU", "SKU", "Product Handle", "Product Title", "Retail Price", "Supplier Subtitle", "Subtitle", "Sync Status", "Last Synced At"]
+    const syncedAt = new Date("2026-12-10T09:00:00.000Z")
+
+    /** Reads the tab and runs the passthrough adapter, as the first half of a cycle does. */
+    async function startCycle(grid: CellValue[][]) {
+      const sheets = createFakeGoogleSheet({ Sheet1: grid })
+      const io = createSheetSupplierTabIO({ sheets, tabName: "Sheet1", readStoredHashes: noStoredHashes })
+      const { rawRows } = await io.readCurrentRows()
+      const products = (await passthroughAdapter(rawRows, context)).map(okProduct)
+      const synced = (product: CanonicalProduct) => ({ product, writeBack: { status: "✓ Synced", lastSyncedAt: syncedAt } })
+      const writeSynced = (...rows: CanonicalProduct[]) =>
+        io.writeBack({ tabName: "Sheet1", syncedRows: rows.map(synced), unchangedRows: [], blockedRows: [], applyOutcomes: [] })
+      return { sheets, io, products, writeSynced }
+    }
+
+    const row = (supplierSku: string, extra: Record<string, CellValue> = {}) => ({
+      "Supplier SKU": supplierSku, "Product Title": `Table ${supplierSku}`, "Retail Price": 10, "Supplier Subtitle": "Solid timber", ...extra,
+    })
+
+    it("doesn't overwrite a blank cell someone filled in during the cycle", async () => {
+      const { sheets, products, writeSynced } = await startCycle(tab(HEADER, row("s1")))
+      const edited = sheets.tab("Sheet1")
+      edited[1][HEADER.indexOf("Subtitle")] = "Typed mid-cycle"
+      sheets.setTab("Sheet1", edited)
+
+      await writeSynced(products[0])
+
+      expect(sheets.tab("Sheet1")[1]).toEqual(
+        ["s1", "man_s1", "table-s1", "Table s1", 10, "Solid timber", "Typed mid-cycle", "✓ Synced", "2026-12-10T09:00:00.000Z"]
+      )
+    })
+
+    it("finds each row where it is at write time, and skips a row deleted during the cycle", async () => {
+      const { sheets, products, writeSynced } = await startCycle(tab(HEADER, row("s1"), row("s2"), row("s3")))
+      const [, first, , third] = sheets.tab("Sheet1")
+      const inserted = ["new-row", "", "", "Typed mid-cycle"]
+      sheets.setTab("Sheet1", [HEADER, inserted, third, first]) // s2 deleted, s3 and s1 swapped, a row inserted above
+
+      await writeSynced(...products)
+
+      const statusBySupplierSku = Object.fromEntries(
+        sheets.tab("Sheet1").slice(1).map((cells) => [cells[0], cells[HEADER.indexOf("Sync Status")] ?? ""])
+      )
+      expect(statusBySupplierSku).toEqual({ "new-row": "", s3: "✓ Synced", s1: "✓ Synced" })
+      expect(sheets.tab("Sheet1")[1]).toEqual(inserted)
+    })
+
+    it("writes nothing, and says so, when the header row changed during the cycle", async () => {
+      const { sheets, products, writeSynced } = await startCycle(tab(HEADER, row("s1")))
+      const padded = sheets.tab("Sheet1").map((cells) => HEADER.map((_, column) => cells[column] ?? ""))
+      const moved = padded.map(([first, ...rest]) => [...rest, first]) // Supplier SKU moved to the end
+      sheets.setTab("Sheet1", moved)
+
+      const error = await writeSynced(products[0]).then(() => "no error", (e: Error) => e.message)
+
+      expect(error).toBe("Sheet1: columns changed during the sync cycle, so nothing was written back this cycle")
+      expect(sheets.tab("Sheet1")).toEqual(moved.map(trimEnd))
+    })
+
+    it("writes a row with no Supplier SKU or SKU by position, but never onto a row that has one", async () => {
+      const noKeys = { "Retail Price": 10 }
+      const failed = () => ({ anchor: "batch position #1", product: null, status: "✗ Product Title is required" })
+
+      const untouched = await startCycle(tab(HEADER, row("s1"), noKeys))
+      await untouched.io.writeBack({ tabName: "Sheet1", syncedRows: [], unchangedRows: [], blockedRows: [failed()], applyOutcomes: [] })
+      expect(untouched.sheets.tab("Sheet1")[2][HEADER.indexOf("Sync Status")]).toBe("✗ Product Title is required")
+
+      const shifted = await startCycle(tab(HEADER, row("s1"), noKeys))
+      const [header, ...rows] = shifted.sheets.tab("Sheet1")
+      shifted.sheets.setTab("Sheet1", [header, ["s0"], ...rows]) // a keyed row inserted above both
+      await shifted.io.writeBack({ tabName: "Sheet1", syncedRows: [], unchangedRows: [], blockedRows: [failed()], applyOutcomes: [] })
+      expect(shifted.sheets.tab("Sheet1").map((cells) => cells[HEADER.indexOf("Sync Status")] ?? "")).toEqual(
+        ["Sync Status", "", "", ""]
+      )
+    })
+
+    it("writes a duplicate Supplier SKU's status to every row that has it", async () => {
+      const { sheets, io, products } = await startCycle(tab(HEADER, row("s1", { SKU: "man_s1" }), row("s1"), row("s2")))
+      const status = '✗ Supplier SKU "s1" appears on 2 rows'
+
+      await io.writeBack({
+        tabName: "Sheet1",
+        syncedRows: [],
+        unchangedRows: [],
+        blockedRows: products.slice(0, 2).map((product) => ({ anchor: product.sku, product, status })),
+        applyOutcomes: [],
+      })
+
+      expect(sheets.tab("Sheet1").map((cells) => cells[HEADER.indexOf("Sync Status")] ?? "")).toEqual(["Sync Status", status, status, ""])
+    })
+
+    it("marks a row that already matches Medusa as synced, keeping its Last Synced At", async () => {
+      const stale = { "Sync Status": "⚠ Option \"Size\" is blank", "Last Synced At": "2026-11-12T12:50:20.000Z" }
+      const { sheets, io, products } = await startCycle(tab(HEADER, row("s1", { SKU: "man_s1", ...stale })))
+
+      await io.writeBack({ tabName: "Sheet1", syncedRows: [], unchangedRows: products, blockedRows: [], applyOutcomes: [] })
+
+      const [cells] = sheets.tab("Sheet1").slice(1)
+      expect([cells[HEADER.indexOf("Sync Status")], cells[HEADER.indexOf("Last Synced At")]]).toEqual(["✓ Synced", "2026-11-12T12:50:20.000Z"])
+    })
   })
 })

@@ -228,7 +228,7 @@ One unified `Sync Status` column per row:
 
 | Value | Meaning |
 |---|---|
-| `✓ Synced` | Row applied successfully |
+| `✓ Synced` | Row applied successfully, or already matches Medusa (a stale `⚠` is replaced once the row is fixed, keeping Last Synced At) |
 | `✗ <error text, verbatim from AdapterRowResult.error>` | Adapter-level validation failure |
 | `⚠ Needs SKU` | Incomplete-placeholder SKU (ADR 0004) |
 | `⚠ <field> doesn't match this product's other N variants` | Product-level disagreement, dissenting row (majority rule) |
@@ -236,10 +236,13 @@ One unified `Sync Status` column per row:
 | `⚠ <Category/Collection/Type/Shipping Profile/Sales Channel> "<value>" doesn't exist in Medusa` | A reference that can't be resolved; the product doesn't sync, others do (#25, #27) |
 | `⚠ Option "<name>" is blank – every variant of this product needs a value` | A row leaves blank an option its sibling rows fill; the product doesn't sync, others do (#28) |
 | `⚠ Option "<name>" has no value` | A row names an option but gives it no value; the product doesn't sync, others do (#29) |
+| `✗ Supplier SKU "<sku>" appears on N rows` | Rows sharing a Supplier SKU can't be told apart; none of them sync (#30) |
 
 Plus a **`Last Synced At`** timestamp, updated whenever a row successfully syncs.
 
-**Reconciling re-flag-every-cycle with idempotency**: "never silently cleared" doesn't require literally rewriting identical text every cycle. A row with an unchanged hash reproduces identical Adapter output (it's a pure function), so its error is already sitting visibly uncleared from the previous cycle — skipping the rewrite doesn't violate the policy. The product-level consistency check is unaffected by row hashing; it's a cross-row check on current merged state, always run fresh.
+**What write-back may touch** (ADR 0007): only Sync Status, Last Synced At, and cells that were blank when the cycle read them and that Seeding filled (including a derived SKU). It never overwrites a value someone typed. Just before writing, the tab is re-read: a target cell that is no longer blank is skipped, each row is found where it is now by Supplier SKU then SKU (a row with neither only if the same sheet row still has neither), and a row deleted mid-cycle is skipped. If the header row changed during the cycle, nothing is written and the cycle reports it; Medusa may already be updated, and the next cycle finds those rows unchanged and marks them `✓ Synced`. A Google API failure stops the cycle with no retry; the next cycle recovers the same way.
+
+**Reconciling re-flag-every-cycle with idempotency**: "never silently cleared" doesn't require literally rewriting identical text every cycle. A row with an unchanged hash reproduces identical Adapter output (it's a pure function), so its error is already sitting visibly uncleared from the previous cycle — skipping the rewrite doesn't violate the policy. The one exception is a row whose hash matches Medusa again after being flagged: its stale `⚠` is replaced with `✓ Synced` (#30). The product-level consistency check is unaffected by row hashing; it's a cross-row check on current merged state, always run fresh.
 
 **One status per row, never stacked**: by construction of the pipeline, a row with an Adapter-level failure never reaches the product-consistency-check stage, so exactly one status applies at a time.
 

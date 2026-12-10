@@ -75,55 +75,76 @@ function seedSourceKey(key: string): string | null {
   return null
 }
 
+const SYNCED_STATUS = "✓ Synced"
+
 type ReadRow = { sheetRow: number; raw: RawRow }
 
 export function createSheetSupplierTabIO({ sheets, tabName, readStoredHashes }: CreateSheetSupplierTabIOInput): SupplierTabIO {
-  // What the last read saw, so write-back finds each column by header and each row by key.
+  // What the cycle's read saw: the Seeding source values, and the header to compare at write time.
   let keys: string[] = []
   let readRows: ReadRow[] = []
 
-  const rowForProduct = (product: CanonicalProduct): ReadRow | undefined =>
-    (product.supplierSku ? readRows.find(({ raw }) => raw["supplier sku"] === product.supplierSku) : undefined) ??
-    readRows.find(({ raw }) => raw.sku === product.sku)
-
-  const rowForAnchor = (anchor: string): ReadRow | undefined => {
-    const batchPosition = /^batch position #(\d+)$/.exec(anchor)
-    return batchPosition ? readRows[Number(batchPosition[1])] : readRows.find(({ raw }) => raw["supplier sku"] === anchor)
+  const readTab = async () => {
+    const [range] = await sheets.batchRead([quoteTabName(tabName)])
+    return parseTab(range?.values ?? [])
   }
 
-  const cell = (row: ReadRow, header: string, value: CellValue): SheetRangeValues => ({
-    range: `${quoteTabName(tabName)}!${columnLetter(keys.indexOf(headerKey(header)) + 1)}${row.sheetRow}`,
+  /**
+   * The rows holding this product, by Supplier SKU then SKU. Usually one; every row sharing the
+   * Supplier SKU when it is duplicated, since those rows can't be told apart (ADR 0007).
+   */
+  const findAllByProduct = (rows: ReadRow[], product: CanonicalProduct): ReadRow[] => {
+    const bySupplierSku = product.supplierSku ? rows.filter(({ raw }) => raw["supplier sku"] === product.supplierSku) : []
+    return bySupplierSku.length > 0 ? bySupplierSku : rows.filter(({ raw }) => raw.sku === product.sku).slice(0, 1)
+  }
+
+  const findByProduct = (rows: ReadRow[], product: CanonicalProduct): ReadRow | undefined => {
+    const found = findAllByProduct(rows, product)
+    return found.length === 1 ? found[0] : undefined
+  }
+
+  const findByAnchor = (rows: ReadRow[], anchor: string): ReadRow | undefined => {
+    const batchPosition = /^batch position #(\d+)$/.exec(anchor)
+    return batchPosition ? rows[Number(batchPosition[1])] : rows.find(({ raw }) => raw["supplier sku"] === anchor)
+  }
+
+  /**
+   * A row with neither Supplier SKU nor SKU can only be found by position: the row now at the same
+   * sheet row, provided it still has neither, so a status never lands on someone else's row. A
+   * row that does have one is found by it, as any other row is.
+   */
+  const findReadRowNow = (rows: ReadRow[], read: ReadRow): ReadRow | undefined => {
+    const hasKey = ({ raw }: ReadRow) => raw["supplier sku"] !== null || raw.sku !== null
+    if (read.raw["supplier sku"] !== null) return rows.find(({ raw }) => raw["supplier sku"] === read.raw["supplier sku"])
+    if (read.raw.sku !== null) return rows.find(({ raw }) => raw.sku === read.raw.sku)
+    const now = rows.find(({ sheetRow }) => sheetRow === read.sheetRow)
+    return now && !hasKey(now) ? now : undefined
+  }
+
+  const cell = (sheetRow: number, header: string, value: CellValue): SheetRangeValues => ({
+    range: `${quoteTabName(tabName)}!${columnLetter(keys.indexOf(headerKey(header)) + 1)}${sheetRow}`,
     values: [[value]],
   })
 
-  /** Writes for the blank cells Seeding filled on this row (never a Deliberate Blank, which isn't blank). */
-  const seededCells = (row: ReadRow, product: CanonicalProduct): SheetRangeValues[] =>
+  /**
+   * Writes for the cells Seeding filled: blank when the cycle read them and still blank now, so
+   * nothing typed in the meantime is lost (ADR 0007). A Deliberate Blank is never blank.
+   */
+  const seededCells = (read: ReadRow, current: ReadRow, product: CanonicalProduct): SheetRangeValues[] =>
     keys.flatMap((key) => {
-      if (row.raw[key] !== null) return []
+      if (read.raw[key] !== null || current.raw[key] !== null) return []
       const value =
         key === "sku" ? product.sku : key === "product handle" ? product.productHandle : (() => {
           const source = seedSourceKey(key)
-          return source ? row.raw[source] ?? null : null
+          return source ? read.raw[source] ?? null : null
         })()
-      return value === null || value === undefined ? [] : [cell(row, key, value)]
+      return value === null || value === undefined ? [] : [cell(current.sheetRow, key, value)]
     })
 
   return {
     async readCurrentRows() {
-      const [range] = await sheets.batchRead([quoteTabName(tabName)])
-      const [header = [], ...dataRows] = range?.values ?? []
-      keys = header.map(headerKey)
+      ;({ keys, rows: readRows } = await readTab())
       checkHeader(tabName, keys)
-
-      readRows = dataRows.flatMap((cells, index) => {
-        if (!cells.some((value) => value !== "" && value !== null)) return []
-        const raw: RawRow = {}
-        keys.forEach((key, column) => {
-          const value = cells[column]
-          raw[key] = value === undefined || value === null || value === "" ? null : (value as string | number)
-        })
-        return [{ sheetRow: index + 2, raw }]
-      })
       const rawRows = readRows.map(({ raw }) => raw)
 
       // ADR 0006: an existing row is the Sheet's current state, read through the same mapping the
@@ -142,21 +163,48 @@ export function createSheetSupplierTabIO({ sheets, tabName, readStoredHashes }: 
       return { existingRows, rawRows }
     },
     async writeBack(outcome) {
+      // Re-read just before writing, so rows are found where they are now (ADR 0007).
+      const current = await readTab()
+      if (current.keys.join("\u0000") !== keys.join("\u0000")) {
+        // Columns moved since the read: every column position below would be stale. Medusa may
+        // already be updated; the next cycle finds those rows unchanged and marks them synced.
+        throw new HeaderChangedDuringCycleError(tabName)
+      }
       const writes: SheetRangeValues[] = []
 
       for (const blocked of outcome.blockedRows) {
-        const row = blocked.product ? rowForProduct(blocked.product) : rowForAnchor(blocked.anchor)
-        if (!row) continue
-        writes.push(cell(row, "Sync Status", blocked.status), ...(blocked.product ? seededCells(row, blocked.product) : []))
+        if (!blocked.product) {
+          const read = findByAnchor(readRows, blocked.anchor)
+          const now = read && findReadRowNow(current.rows, read)
+          if (now) writes.push(cell(now.sheetRow, "Sync Status", blocked.status))
+          continue
+        }
+        const read = findByProduct(readRows, blocked.product)
+        const now = findAllByProduct(current.rows, blocked.product)
+        // Rows that can't be told apart get the status only: seeding one row's values into all of them would be a guess.
+        if (read && now.length === 1) {
+          writes.push(cell(now[0].sheetRow, "Sync Status", blocked.status), ...seededCells(read, now[0], blocked.product))
+        } else {
+          writes.push(...now.map((row) => cell(row.sheetRow, "Sync Status", blocked.status)))
+        }
       }
       for (const synced of outcome.syncedRows) {
-        const row = rowForProduct(synced.product)
-        if (!row) continue
+        const read = findByProduct(readRows, synced.product)
+        const now = findByProduct(current.rows, synced.product)
+        if (!read || !now) continue
         writes.push(
-          cell(row, "Sync Status", synced.writeBack.status),
-          cell(row, "Last Synced At", synced.writeBack.lastSyncedAt.toISOString()),
-          ...seededCells(row, synced.product)
+          cell(now.sheetRow, "Sync Status", synced.writeBack.status),
+          cell(now.sheetRow, "Last Synced At", synced.writeBack.lastSyncedAt.toISOString()),
+          ...seededCells(read, now, synced.product)
         )
+      }
+
+      // Rows that already match Medusa: confirm the status (clearing a stale ⚠), keep Last Synced At.
+      for (const product of outcome.unchangedRows) {
+        const now = findByProduct(current.rows, product)
+        if (now && now.raw["sync status"] !== SYNCED_STATUS) {
+          writes.push(cell(now.sheetRow, "Sync Status", SYNCED_STATUS))
+        }
       }
 
       if (writes.length > 0) {
@@ -164,6 +212,29 @@ export function createSheetSupplierTabIO({ sheets, tabName, readStoredHashes }: 
       }
     },
   }
+}
+
+/** Write-back refused because the header row changed after the cycle read it (ADR 0007). */
+export class HeaderChangedDuringCycleError extends Error {
+  constructor(tabName: string) {
+    super(`${tabName}: columns changed during the sync cycle, so nothing was written back this cycle`)
+  }
+}
+
+/** A tab's header keys and non-blank data rows, each with its 1-based sheet row number. */
+function parseTab(values: CellValue[][]): { keys: string[]; rows: ReadRow[] } {
+  const [header = [], ...dataRows] = values
+  const keys = header.map(headerKey)
+  const rows = dataRows.flatMap((cells, index) => {
+    if (!cells.some((value) => value !== "" && value !== null)) return []
+    const raw: RawRow = {}
+    keys.forEach((key, column) => {
+      const value = cells[column]
+      raw[key] = value === undefined || value === null || value === "" ? null : (value as string | number)
+    })
+    return [{ sheetRow: index + 2, raw }]
+  })
+  return { keys, rows }
 }
 
 function quoteTabName(tabName: string): string {

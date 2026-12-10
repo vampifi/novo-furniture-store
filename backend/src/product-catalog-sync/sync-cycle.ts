@@ -42,6 +42,12 @@ export interface SupplierTabSyncOutcome {
   blockedRows: BlockedSyncStatusRow[]
   /** Rows whose Medusa apply succeeded this cycle - write `✓ Synced` + Last Synced At. */
   syncedRows: SupplierTabSyncedRow[]
+  /**
+   * Rows that already match Medusa (unchanged since their last sync), so nothing was applied. Their
+   * Sync Status should read `✓ Synced`, keeping Last Synced At: this clears a stale `⚠` once a row
+   * is put back to what Medusa holds (issue #30).
+   */
+  unchangedRows: CanonicalProduct[]
   /** The raw per-product apply results, for logging/observability - not all "applied" entries
    * necessarily end up in `syncedRows` by handle; this is kept for operational visibility of
    * "skipped"/"failed" outcomes the Sheet write-back intentionally says nothing about (spec §9
@@ -110,9 +116,12 @@ export async function runSupplierTabSyncCycle(
   const adapterResults = await tab.adapter(rawRows, tab.context)
 
   const failedRows = adapterResults.filter(isFailedAdapterResult)
-  const freshProducts = adapterResults.filter(isOkAdapterResult).map((result) => result.product)
+  const { uniqueProducts: freshProducts, duplicateRows } = splitDuplicateSupplierSkus(
+    adapterResults.filter(isOkAdapterResult).map((result) => result.product)
+  )
 
   const { rowsToWriteBack, rowsNeedingMedusaSync } = reconcileSupplierTabRows(existingRows, freshProducts)
+  const reconciledSupplierSkus = new Set(rowsToWriteBack.map(({ product }) => product.supplierSku))
 
   // Computed once (issue #19) - shared by resolveSyncStatusForCycle and applyReadyRows below,
   // rather than each independently calling checkProductLevelFieldConsistency. See this module's
@@ -161,12 +170,38 @@ export async function runSupplierTabSyncCycle(
 
   const outcome: SupplierTabSyncOutcome = {
     tabName: tab.name,
-    blockedRows: [...statusResult.blockedRows, ...blockedByReference],
+    blockedRows: [...duplicateRows, ...statusResult.blockedRows, ...blockedByReference],
     syncedRows,
+    unchangedRows: freshProducts.filter(
+      (product) => product.supplierSku !== null && !reconciledSupplierSkus.has(product.supplierSku)
+    ),
     applyOutcomes,
   }
 
   await tab.io.writeBack(outcome)
 
   return outcome
+}
+
+/**
+ * Rows sharing a Supplier SKU can't be told apart, by reconciliation or by write-back, so every
+ * one of them is blocked rather than one silently winning (ADR 0007).
+ */
+function splitDuplicateSupplierSkus(products: CanonicalProduct[]): {
+  uniqueProducts: CanonicalProduct[]
+  duplicateRows: BlockedSyncStatusRow[]
+} {
+  const countBySupplierSku = new Map<string, number>()
+  for (const { supplierSku } of products) {
+    if (supplierSku !== null) countBySupplierSku.set(supplierSku, (countBySupplierSku.get(supplierSku) ?? 0) + 1)
+  }
+  const isDuplicate = ({ supplierSku }: CanonicalProduct) => supplierSku !== null && (countBySupplierSku.get(supplierSku) ?? 0) > 1
+  return {
+    uniqueProducts: products.filter((product) => !isDuplicate(product)),
+    duplicateRows: products.filter(isDuplicate).map((product) => ({
+      anchor: product.sku,
+      product,
+      status: `✗ Supplier SKU "${product.supplierSku}" appears on ${countBySupplierSku.get(product.supplierSku as string)} rows`,
+    })),
+  }
 }
