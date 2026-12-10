@@ -31,8 +31,16 @@ A Canonical Product field the Supplier Adapter populates and refreshes on every 
 _Avoid_: System field, synced field
 
 **Business-Owned Field**:
-A Canonical Product field the Supplier Adapter sets only when the row is first created. After that it belongs to the business owner and the adapter never overwrites it again, however the underlying supplier data changes.
+A Canonical Product field that belongs to the business owner: the Supplier Adapter never overwrites a value in it, however the underlying supplier data changes. While it is blank it is filled by Seeding.
 _Avoid_: Editable field, manual field
+
+**Seeding**:
+Filling a blank Business-Owned Field from its Adapter-Owned counterpart (e.g. Title from Supplier Title), so a new row starts with the supplier's values until the business owner changes them.
+_Avoid_: Defaulting, copying down
+
+**Deliberate Blank**:
+A Business-Owned Field the business owner has marked `-` to say "leave this empty", so Seeding never fills it. Used, for example, to leave a supplier's option off a product.
+_Avoid_: Opt-out marker, skip value
 
 **SKU**:
 The stable identifier the business owner assigns to a product in the catalog. The Sync Engine uses it to match a Canonical Product to its Medusa product/variant across sync cycles.
@@ -43,7 +51,7 @@ The identifier a supplier uses for a product in its own system. Distinct from SK
 _Avoid_: Supplier code, vendor SKU
 
 **Sync Engine**:
-The backend component that reads Canonical Products from the Supplier Tabs on a schedule and applies the resulting changes to Medusa. How it applies them is a separate, still-open decision.
+The backend component that reads Canonical Products from the Supplier Tabs on a schedule and applies the resulting changes to Medusa.
 _Avoid_: Sync job, sync service
 
 **Custom Attribute** _(established elsewhere in the codebase; recorded here, not redefined)_:
