@@ -8,7 +8,10 @@
  */
 import { ExecArgs } from "@medusajs/framework/types"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
+import { JWT } from "google-auth-library"
+import { google } from "googleapis"
 import { loadServiceAccountConfigFromEnv, createGoogleSheetsClient } from "../lib/google-sheets"
+import type { GoogleSheetsServiceAccountConfig } from "../lib/google-sheets"
 
 // Full canonical schema, one physical column per field - two option slots and three product
 // image slots (so multi-option variants and repeated images are exercised), one slot for
@@ -115,11 +118,47 @@ const buildSampleRows = (references: Record<string, string>) => [
   sampleRow({ ...sideTable, supplierSku: "sku-303", supplierCost: "60", retailPrice: "109.00", supplierOption1Value: "Large", productTitle: "Side Table XL" }),
 ]
 
+/**
+ * The hover note on each header whose blank cells are filled from the supplier's column (Seeding),
+ * explaining the Deliberate Blank `-` (ADR 0007). The poller never touches headers; only this
+ * setup does.
+ */
+function seedingNote(header: string): string | null {
+  if (header === "Product Title") return "Blank cells are filled from Supplier Title. A product always needs a title."
+  if (/^Option \d+ Name$/.test(header)) return "Type - to leave this option off for this row. Blank cells are filled from the supplier's columns."
+  if (["Subtitle", "Description", "Retail Price"].includes(header) || /^Option \d+ Value$/.test(header) || /^Attribute \d+ Value$/.test(header)) {
+    return "Type - to leave this empty on purpose. Blank cells are filled from the supplier's column."
+  }
+  return null
+}
+
+async function writeHeaderNotes(config: GoogleSheetsServiceAccountConfig): Promise<number> {
+  const auth = new JWT({ email: config.clientEmail, key: config.privateKey, scopes: ["https://www.googleapis.com/auth/spreadsheets"] })
+  const api = google.sheets({ version: "v4", auth }).spreadsheets
+  const { data } = await api.get({ spreadsheetId: config.spreadsheetId, fields: "sheets.properties" })
+  const sheetId = data.sheets?.find((sheet) => sheet.properties?.title === TAB_NAME)?.properties?.sheetId
+  const notes = HEADER_ROW.map((header, column) => ({ column, note: seedingNote(header) })).filter(({ note }) => note !== null)
+  await api.batchUpdate({
+    spreadsheetId: config.spreadsheetId,
+    requestBody: {
+      requests: notes.map(({ column, note }) => ({
+        updateCells: {
+          range: { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: column, endColumnIndex: column + 1 },
+          rows: [{ values: [{ note }] }],
+          fields: "note",
+        },
+      })),
+    },
+  })
+  return notes.length
+}
+
 export default async function setupFullSchemaSheet({ container }: ExecArgs) {
   const logger = container.resolve(ContainerRegistrationKeys.LOGGER)
   const query = container.resolve(ContainerRegistrationKeys.QUERY)
   const productModule = container.resolve(Modules.PRODUCT)
-  const sheets = createGoogleSheetsClient(loadServiceAccountConfigFromEnv())
+  const config = loadServiceAccountConfigFromEnv()
+  const sheets = createGoogleSheetsClient(config)
 
   // The sample rows reference real Medusa records, so "every column populated" can actually sync.
   const collection =
@@ -147,4 +186,5 @@ export default async function setupFullSchemaSheet({ container }: ExecArgs) {
   await sheets.batchWrite([{ range: `${TAB_NAME}!A1:${LAST_COLUMN}${lastRow}`, values: [HEADER_ROW, ...SAMPLE_ROWS] }])
 
   logger.info(`Wrote full-schema header + ${SAMPLE_ROWS.length} sample rows to ${TAB_NAME}!A1:${LAST_COLUMN}${lastRow}`)
+  logger.info(`Added the "-" hint to ${await writeHeaderNotes(config)} header notes`)
 }

@@ -39,10 +39,14 @@ export default async function productCatalogSyncJob(container: MedusaContainer):
     } else if (result.outcome === "failed") {
       logger.error(`[product-catalog-sync] "${result.tabName}" cycle failed.`, result.error as Error)
     } else if (result.outcome === "completed") {
-      logger.info(
-        `[product-catalog-sync] "${result.tabName}" cycle completed: ` +
-          `${result.result.syncedRows.length} synced, ${result.result.blockedRows.length} blocked.`
-      )
+      const { syncedRows, blockedRows, applyOutcomes } = result.result
+      const summary = `[product-catalog-sync] "${result.tabName}" cycle completed: ${syncedRows.length} synced, ${blockedRows.length} blocked.`
+      // A cycle that sent nothing to Medusa logs at debug, so a quiet minute doesn't print a line.
+      if (applyOutcomes.length === 0) {
+        logger.debug(summary)
+      } else {
+        logger.info(summary)
+      }
     }
   }
 }

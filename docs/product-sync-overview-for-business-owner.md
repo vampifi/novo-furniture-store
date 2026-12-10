@@ -25,6 +25,10 @@ Each tab has two kinds of columns:
 
 So day to day, you'll mostly be reviewing the sheet, setting prices, and occasionally renaming things — not typing out product descriptions or hunting down photos.
 
+A "yours to set" cell that you leave **blank** is filled in from the supplier's version. If you want it to stay empty on purpose, type a single **`-`** instead. For example, typing `-` in a product's option name (like "Size") leaves that option off the product, even though the supplier offers it. Hover over a column's header in the Sheet to see this reminder.
+
+You can rearrange columns or add new ones for your own notes — the system finds its columns by their header names, and ignores any it doesn't recognise. Please don't rename the system's column headers.
+
 ## What stays exactly the same
 
 - Stock levels stay managed entirely in the website's admin system, not the Sheet.
